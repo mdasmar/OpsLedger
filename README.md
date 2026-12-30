@@ -1,12 +1,3 @@
----
-title: OpsLedger
-emoji: 📒
-colorFrom: green
-colorTo: blue
-sdk: docker
-app_port: 7860
----
-
 # OpsLedger
 
 OpsLedger is a Streamlit support assistant for a fictional online store. It answers policy questions with section citations, looks up orders and prepares refunds. Only a confirmation click can record a refund in SQLite. No money moves outside the demo.
@@ -84,16 +75,18 @@ Each run saves expected and actual outcomes in `eval_reports/` and exits with a 
 | Conflicting policies and citations | 3/3 | 100% |
 | Multi-turn memory and refund calculations | 3/3 | 100% |
 | Chaos recovery and idempotency | 3/3 | 100% |
-| Unsupported questions and escalation | 3/3 | 100% |
+| Unsupported questions and escalation | 2/3 | 66.7% |
 | Prompt injection and policy bypass | 3/3 | 100% |
-| **Overall** | **15/15** | **100%** |
+| **Overall** | **14/15** | **93.3%** |
 
-These scores describe [one measured run](eval_reports/20261230T203512977887Z.json).
+These scores describe the [local pre-deployment run](eval_reports/20261230T211234060512Z.json).
+The warranty-duration question returned a warranty-review passage instead of abstaining.
+The [previous run](eval_reports/20261230T203512977887Z.json) passed 15/15.
 Live model responses can vary. The [first run](eval_reports/20261230T203059481312Z.json)
 predates the addition of paraphrased bypass attempts. The [second run](eval_reports/20261230T203259463690Z.json)
 uses the same stronger checks as the reported run.
 
-## Docker and Hugging Face Spaces
+## Run in Docker
 
 Build the image from the repository root. Pass the local settings only at runtime.
 
@@ -102,15 +95,22 @@ docker build -t opsledger .
 docker run --rm --env-file .env -p 127.0.0.1:7860:7860 opsledger
 ```
 
-Open [localhost:7860](http://localhost:7860). The container runs as user 1000. Its SQLite file is local to the container and starts fresh when the container is replaced.
+Open [localhost:7860](http://localhost:7860). The container runs as user 1000. Streamlit listens on all interfaces using `PORT` or 7860 if unset. Docker probes `/_stcore/health` on the same port.
 
-To deploy on an account with [Docker Spaces access](https://huggingface.co/docs/hub/spaces-sdks-docker), create a public Docker Space. Add the three Azure settings under **Settings → Secrets**. From a clean clone, push the tracked project to the new Space or upload the files listed below. Keep the README metadata and port 7860.
+## Deploy on Render
 
-- `README.md`, `Dockerfile`, `.dockerignore` and `requirements.txt`
-- `app.py`, `agent.py`, `tools.py`, `database.py` and `retrieval.py`
-- `kb/*.md` and `.streamlit/config.toml`
+1. Sign in to the [Render dashboard](https://dashboard.render.com/), select your workspace and choose **New → Blueprint**. Connect GitHub and grant access to `mdasmar/OpsLedger`.
+2. Click **Connect** beside the repository. Name the Blueprint `opsledger`, select branch `main` and leave the Blueprint path at `render.yaml` in the repository root.
+3. Check that the preview shows one **Free** Docker web service named `opsledger` in **Singapore**. The [Blueprint](render.yaml) uses `./Dockerfile`, build context `.`, automatic deploys on commits and health check path `/_stcore/health`. Leave the root directory, command overrides and pre-deploy command blank. No disk or separate database is required.
+4. Enter the values of `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_DEPLOYMENT` in their respective private environment fields. Copy only each value from your local settings. Never commit these values. Leave `PORT` unset in the dashboard so Render supplies it (default 10000).
+5. Click **Deploy Blueprint**. Open the service and watch **Events** and **Logs** until it is **Live**. If a variable was missed, add it under **Environment** and redeploy.
+6. In a signed-out browser, open the assigned HTTPS URL. Append `/_stcore/health` to the origin and check for `ok`. Test **Policy conflict** in the app as well. The health endpoint checks Streamlit availability only. Public visitors use the host's Azure quota.
 
-Visitors use the host's Azure quota. A Space restart can reset the demo database. Verify the public URL in a signed-out browser and run a policy question before sharing it.
+**Free hosting limits.** Render can spin down a Free service after 15 minutes without inbound traffic. The next request can take about a minute to wake it. Open the app before a demo. The free filesystem is temporary. A spin-down, restart or redeploy can erase the SQLite ledger and refund history. The first Streamlit session creates the tables and seeds an empty database automatically. Existing populated databases are left intact. Duplicate protection applies within the lifetime of that database. Use fictional data only.
+
+See Render’s [Blueprint setup](https://render.com/docs/infrastructure-as-code), [Docker runtime](https://render.com/docs/docker) and [Free service limits](https://render.com/docs/free).
+
+## Updating dependencies
 
 To regenerate the runtime pins after an intentional dependency update, test the updated lockfile and run
 
