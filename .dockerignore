@@ -1,0 +1,13 @@
+*
+!Dockerfile
+!requirements.txt
+!app.py
+!agent.py
+!database.py
+!retrieval.py
+!tools.py
+!kb/
+!kb/*.md
+!.streamlit/
+!.streamlit/config.toml
+.streamlit/secrets.toml

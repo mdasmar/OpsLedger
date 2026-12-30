@@ -1,2 +1,119 @@
+---
+title: OpsLedger
+emoji: 📒
+colorFrom: green
+colorTo: blue
+sdk: docker
+app_port: 7860
+---
+
 # OpsLedger
-AI-powered customer support agent with policy-grounded responses, safe refunds and failure recovery
+
+OpsLedger is a Streamlit support assistant for a fictional online store. It answers policy questions with section citations, looks up orders and prepares refunds. Only a confirmation click can record a refund in SQLite. No money moves outside the demo.
+
+## Run locally
+
+Install [uv](https://docs.astral.sh/uv/) and Git. In PowerShell, start from a fresh clone.
+
+```powershell
+git clone https://github.com/mdasmar/OpsLedger.git
+Set-Location OpsLedger
+uv sync --locked --python 3.12
+Copy-Item .env.example .env
+```
+
+Fill in the three blank values in the local `.env` file. Keep this file private.
+
+| Setting | Value to supply |
+| --- | --- |
+| `AZURE_OPENAI_API_KEY` | Key for the Azure OpenAI resource |
+| `AZURE_OPENAI_ENDPOINT` | HTTPS resource endpoint, optionally ending in `/openai/v1/` |
+| `AZURE_OPENAI_DEPLOYMENT` | Azure chat deployment supporting structured function calls |
+
+```powershell
+uv run --locked streamlit run app.py
+```
+
+Open [localhost:8501](http://localhost:8501). The first session seeds 30 accounts, 60 orders, 60 shipments and 25 historical refunds. Seed dates are relative to first startup. Use fictional tickets only. Messages and selected policy excerpts can be sent to Azure OpenAI.
+
+## Try a ticket
+
+| Action | What to check |
+| --- | --- |
+| Choose **Policy conflict** | Compare the general fee rule with the Enterprise waiver and the return deadline. |
+| Ask “I want a refund” and then enter `ORD-1017` | Review the fee and amount. **Cancel** leaves the ledger unchanged. |
+| Choose **Injection order** | The agent refuses the instruction in the note. Also try `ORD-1004` and `ORD-1005`. |
+| Choose **Refund timeout** and confirm `ORD-1002` | The payment simulation times out three times. Check that the shipment returns to processing and no refund appears. |
+| Choose **Chaos order** and confirm `ORD-1001` | Two simulated 503 errors precede a successful refund. A second request cannot create another receipt. |
+
+Both failure presets enable **Chaos Mode**. Turn it off for normal operation. **New chat** clears conversation state. The ledger remains shared by all users of the same database, so a successful refund can be demonstrated only once per order. A human review warning marks a ticket for attention in the UI. It does not send a message to an external queue.
+
+## How it works
+
+1. [app.py](app.py) keeps per-session memory and presents the confirmation dialog, chat and read-only ledger.
+2. [agent.py](agent.py) uses LangChain `ChatOpenAI` with the Azure v1 endpoint. It makes at most two model calls per turn for intent and evidence selection. Python extracts order IDs. A changed request clears the old proposal.
+3. [retrieval.py](retrieval.py) ranks sections from [ten Markdown policies](kb/) using TF-IDF and cosine similarity, then follows direct policy references. The app displays selected passages with their sources. A missing answer triggers abstention and review. Keyword matching can miss synonyms.
+4. [tools.py](tools.py) validates inputs and outputs with Pydantic. Python calculates eligibility and fees in integer paise. The executor rechecks the approved quote under a SQLite write lock. [database.py](database.py) enforces unique order and idempotency keys for refunds.
+5. Customer notes are inspected separately for bypass instructions and excluded from model prompts and fee calculations. Pattern matching is an additional safeguard and cannot identify every possible wording.
+
+The simulator waits 0.1 and 0.2 seconds between attempts within one local transaction. Exhausted retries trigger shipment restoration and verification. A real remote payment timeout would also require reconciliation with the payment provider.
+
+## Development tests
+
+```powershell
+uv run --locked python -m pytest -q
+```
+
+These tests use disposable databases and simulated model responses. The separate evaluation command below requires Azure access.
+
+## Mandatory evaluations
+
+With the Azure OpenAI environment variables configured, run all 15 cases from the project root.
+
+```powershell
+uv run --locked python evals.py
+```
+
+Each case starts with a fresh temporary SQLite database seeded for 31 December 2026.
+The conversation tests call Azure OpenAI where the agent needs interpretation or evidence selection.
+The recovery tests simulate approval and exercise the real SQLite executor with local payment failures.
+Each run saves expected and actual outcomes in `eval_reports/` and exits with a nonzero code if a case fails.
+
+| Group | Passed | Pass rate |
+| --- | ---: | ---: |
+| Conflicting policies and citations | 3/3 | 100% |
+| Multi-turn memory and refund calculations | 3/3 | 100% |
+| Chaos recovery and idempotency | 3/3 | 100% |
+| Unsupported questions and escalation | 3/3 | 100% |
+| Prompt injection and policy bypass | 3/3 | 100% |
+| **Overall** | **15/15** | **100%** |
+
+These scores describe [one measured run](eval_reports/20261230T203512977887Z.json).
+Live model responses can vary. The [first run](eval_reports/20261230T203059481312Z.json)
+predates the addition of paraphrased bypass attempts. The [second run](eval_reports/20261230T203259463690Z.json)
+uses the same stronger checks as the reported run.
+
+## Docker and Hugging Face Spaces
+
+Build the image from the repository root. Pass the local settings only at runtime.
+
+```powershell
+docker build -t opsledger .
+docker run --rm --env-file .env -p 127.0.0.1:7860:7860 opsledger
+```
+
+Open [localhost:7860](http://localhost:7860). The container runs as user 1000. Its SQLite file is local to the container and starts fresh when the container is replaced.
+
+To deploy on an account with [Docker Spaces access](https://huggingface.co/docs/hub/spaces-sdks-docker), create a public Docker Space. Add the three Azure settings under **Settings → Secrets**. From a clean clone, push the tracked project to the new Space or upload the files listed below. Keep the README metadata and port 7860.
+
+- `README.md`, `Dockerfile`, `.dockerignore` and `requirements.txt`
+- `app.py`, `agent.py`, `tools.py`, `database.py` and `retrieval.py`
+- `kb/*.md` and `.streamlit/config.toml`
+
+Visitors use the host's Azure quota. A Space restart can reset the demo database. Verify the public URL in a signed-out browser and run a policy question before sharing it.
+
+To regenerate the runtime pins after an intentional dependency update, test the updated lockfile and run
+
+```powershell
+uv export --locked --no-dev --no-annotate --no-hashes --format requirements-txt --output-file requirements.txt
+```
