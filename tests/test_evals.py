@@ -20,6 +20,29 @@ def test_required_groups():
     assert len({case[0] for group in evals.CASES.values() for case in group}) == 15
 
 
+@pytest.mark.parametrize("group,case", [
+    (group, case) for group, cases in evals.EXTRA_CASES.items() for case in cases
+])
+def test_extra_cases(index, group, case):
+    llm = Mock()
+    llm.with_structured_output.return_value.invoke.return_value = Intent(
+        action="refund", question="", use_previous_order=True
+    )
+    result = evals.run_case(group, case, index, llm)
+    assert result["passed"], result
+
+
+def test_full_score_breakdown(tmp_path, monkeypatch):
+    monkeypatch.setattr(evals, "REPORTS", tmp_path)
+    monkeypatch.setattr(evals, "build_llm", Mock())
+    monkeypatch.setattr(evals, "run_case", lambda group, *args: {"group": group, "passed": group in evals.CASES})
+    assert evals.main(include_extra=True) == 1
+    report = json.loads(next(tmp_path.glob("*.json")).read_text(encoding="utf-8"))
+    assert report["summary"]["Mandatory"] == "15/15"
+    assert report["summary"]["Stretch"] == "0/20"
+    assert report["summary"]["Overall"] == "15/35 (42.9%)"
+
+
 def test_wrong_amount_fails(index):
     llm = Mock()
     llm.with_structured_output.return_value.invoke.return_value = Intent(action="refund", question="")

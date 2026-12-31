@@ -2,13 +2,14 @@
 
 import sqlite3
 from contextlib import closing
+from time import perf_counter
 
 import streamlit as st
 
 from agent import Session, build_llm, handle_turn, money
 from database import DB_PATH, REFUND_TIMEOUT_ORDER, TEMPORARY_ERROR_ORDER, get_connection, initialize_database
 from retrieval import build_index
-from tools import confirm_refund, execute_refund
+from tools import confirm_refund, execute_refund, record_step
 
 
 SCENARIOS = {
@@ -57,6 +58,7 @@ def read_ledger():
 
 def send_message(message: str):
     session = st.session_state.ticket
+    session.trace.clear()
     session.pending = None
     st.session_state.messages.append(("user", message))
     try:
@@ -71,19 +73,25 @@ def send_message(message: str):
 
 def submit_refund(clicked_key: str) -> str:
     session = st.session_state.ticket
+    started = perf_counter()
     approval = confirm_refund(session.pending, clicked_key)
+    record_step(session.trace, "Confirmation", started, accepted=approval is not None)
     if approval is None:
         return "This proposal has expired. Request a new quote."
     order_id = approval.pending.quote.order_id
     session.pending = None
     session.action = ""
+    started = perf_counter()
     try:
         with closing(get_connection(DB_PATH)) as db:
             result = execute_refund(
                 {"order_id": order_id}, db, approval=approval,
-                chaos_mode=st.session_state.chaos_mode,
+                chaos_mode=st.session_state.chaos_mode, trace=session.trace,
             )
+        record_step(session.trace, "execute_refund (total)", started, input={"order_id": order_id},
+                    chaos_mode=st.session_state.chaos_mode, output=result.model_dump(mode="json"))
     except (sqlite3.Error, RuntimeError, ValueError):
+        record_step(session.trace, "execute_refund (total)", started, outcome="verification required")
         session.escalation = "refund_error"
         return f"Could not verify the refund for {order_id}. Review the ledger before retrying."
 
@@ -126,16 +134,36 @@ def refund_dialog(pending):
 
     cancel, confirm = st.columns(2)
     if cancel.button("Cancel", key=f"cancel_{key}", width="stretch"):
+        started = perf_counter()
         session = st.session_state.ticket
         if session.pending == pending:
             session.pending = None
             session.action = ""
+            record_step(session.trace, "Confirmation", started, accepted=False)
             st.session_state.messages.append(("assistant", "Proposal cancelled. No changes made."))
         st.rerun()
     if confirm.button("Confirm refund", key=f"confirm_{key}", type="primary", width="stretch"):
         reply = submit_refund(key)
         st.session_state.messages.append(("assistant", reply))
         st.rerun()
+
+
+def show_trace(session: Session):
+    with st.expander("Execution trace · latest request"):
+        if not session.trace:
+            st.caption("Send a request to inspect its steps.")
+        for number, event in enumerate(session.trace, 1):
+            st.markdown(f"**{number}. {event['step']}** · {event['ms']:.3f} ms")
+            if "chunks" in event:
+                for i, chunk in enumerate(event["chunks"], 1):
+                    st.caption(f"{i}. {chunk['citation']} · {chunk['source']} · {chunk['score']:.4f}")
+                    st.write(chunk["text"])
+                if not event["chunks"]:
+                    st.caption("No matching sections.")
+            else:
+                st.json({k: v for k, v in event.items() if k not in ("step", "ms")})
+        if session.escalation:
+            st.warning(f"Escalation · {session.escalation.replace('_', ' ')}")
 
 
 def main():
@@ -200,6 +228,7 @@ def main():
         refund_tab.dataframe(refunds, hide_index=True, height=385, width="stretch")
         st.caption("Read-only demo data · Amounts in INR · Newest refunds first")
 
+    show_trace(session)
     if session.pending:
         refund_dialog(session.pending)
 

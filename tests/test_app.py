@@ -55,7 +55,15 @@ def test_confirm_refresh_and_new_chat(ui):
     assert app.toggle[0].value
     assert invoke.call_count == 1
     assert app.session_state.ticket.pending.quote.order_id == "ORD-1001"
+    key = app.session_state.ticket.pending.idempotency_key
     click(app, "Confirm refund")
+    trace = app.session_state.ticket.trace
+    assert any("Execution trace" in panel.label for panel in app.expander)
+    assert [s["outcome"] for s in trace if s["step"] == "Payment simulation"] == ["503", "503", "success"]
+    assert [s["delay_seconds"] for s in trace if s["step"] == "Retry backoff"] == [0.1, 0.2]
+    assert trace[-1]["output"]["status"] == "refunded"
+    assert key not in str(trace)
+    assert all(step["ms"] >= 0 for step in trace)
     assert app.session_state.ticket.pending is None
     assert "Receipt #" in app.session_state.messages[-1][1]
     assert "503 on attempt 3" in app.session_state.messages[-1][1]
@@ -65,6 +73,7 @@ def test_confirm_refresh_and_new_chat(ui):
     click(app, "Refresh")
     click(app, "New chat")
     assert app.session_state.messages == []
+    assert app.session_state.ticket.trace == []
     assert app.session_state.ticket.order_id is None
     assert len(app.dataframe[1].value) == 26
     assert invoke.call_count == 1

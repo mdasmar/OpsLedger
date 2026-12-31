@@ -1,7 +1,7 @@
 """Order lookup, refund quotes and confirmed SQLite refunds."""
 
 import sqlite3
-from time import sleep
+from time import perf_counter, sleep
 from datetime import date
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -17,6 +17,13 @@ RESTOCKING_PERCENT = 10
 MAX_ATTEMPTS = 3
 BACKOFF_SECONDS = 0.1
 OrderId = Annotated[str, Field(pattern=r"^ORD-[0-9]{4}$")]
+
+
+def record_step(trace, step, started, **details):
+    """Append only caller-selected fields. Never pass credentials or approvals here."""
+    if trace is not None:
+        elapsed = round((perf_counter() - started) * 1000, 3)
+        trace.append({"step": step, "ms": elapsed, **details})
 
 
 class StrictModel(BaseModel):
@@ -195,10 +202,12 @@ class RefundResult(StrictModel):
 
 
 def prepare_refund(
-    payload: dict, connection: sqlite3.Connection, *, today: date | None = None
+    payload: dict, connection: sqlite3.Connection, *, today: date | None = None, trace=None
 ) -> PendingRefund | None:
     """Keep the result in the current session until confirmed or discarded."""
+    started = perf_counter()
     quote = check_eligibility(payload, connection, today=today)
+    record_step(trace, "check_eligibility", started, input=payload, output=quote.model_dump(mode="json"))
     if not quote.eligible:
         return None
     return PendingRefund(quote=quote, idempotency_key=uuid4().hex)
@@ -241,6 +250,7 @@ def execute_refund(
     approval: ConfirmedRefund | None = None,
     today: date | None = None,
     chaos_mode: bool = False,
+    trace: list | None = None,
 ) -> RefundResult:
     """Execute one approved quote. The caller supplies an idle SQLite connection."""
     order_id = OrderRequest.model_validate(payload).order_id
@@ -267,7 +277,10 @@ def execute_refund(
             )
 
         refund_date = today or date.today()
+        started = perf_counter()
         current = check_eligibility({"order_id": order_id}, connection, today=refund_date)
+        record_step(trace, "Recheck eligibility", started, input={"order_id": order_id},
+                    output=current.model_dump(mode="json"))
         if current.reason == "already_refunded":
             return RefundResult(order_id=order_id, status="already_refunded")
         if not current.eligible:
@@ -276,26 +289,37 @@ def execute_refund(
             return RefundResult(order_id=order_id, status="quote_changed")
 
         if current.reason == "before_dispatch":
+            started = perf_counter()
             update = connection.execute(
                 "UPDATE shipments SET status='cancelled' WHERE order_id=? AND status='processing'",
                 (order_id,),
             )
             if update.rowcount != 1:
                 raise RuntimeError("Expected to cancel one processing shipment")
+            record_step(trace, "Cancel shipment", started, order_id=order_id, status="pending commit")
 
         # Only the local simulator waits inside this transaction. Keep the same
         # approval and cancellation across attempts, and insert a receipt once.
         for attempt in range(1, MAX_ATTEMPTS + 1):
+            started = perf_counter()
             try:
                 if chaos_mode and current.reason == "before_dispatch":
                     simulate_payment(order_id, attempt)
+                record_step(trace, "Payment simulation", started, attempt=attempt, outcome="success")
                 break
             except (ConnectionError, TimeoutError) as error:
+                outcome = "timeout" if isinstance(error, TimeoutError) else "503"
+                record_step(trace, "Payment simulation", started, attempt=attempt, outcome=outcome)
                 if attempt == MAX_ATTEMPTS:
+                    started = perf_counter()
                     restore_shipment(connection, order_id)
+                    record_step(trace, "Restore shipment", started, status="processing", verified=True)
                     status = "compensated" if isinstance(error, TimeoutError) else "service_unavailable"
                     return RefundResult(order_id=order_id, status=status, attempts=attempt)
-                sleep(BACKOFF_SECONDS * 2 ** (attempt - 1))
+                delay = BACKOFF_SECONDS * 2 ** (attempt - 1)
+                started = perf_counter()
+                sleep(delay)
+                record_step(trace, "Retry backoff", started, delay_seconds=delay)
 
         receipt = connection.execute(
             """INSERT INTO refunds

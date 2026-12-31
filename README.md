@@ -1,5 +1,7 @@
 # OpsLedger
 
+[Open the Render demo](https://opsledger-b7b5.onrender.com) · The free service may take about a minute to wake up.
+
 OpsLedger is a Streamlit support assistant for a fictional online store. It answers policy questions with section citations, looks up orders and prepares refunds. Only a confirmation click can record a refund in SQLite. No money moves outside the demo.
 
 ## Run locally
@@ -49,6 +51,21 @@ Both failure presets enable **Chaos Mode**. Turn it off for normal operation. **
 
 The simulator waits 0.1 and 0.2 seconds between attempts within one local transaction. Exhausted retries trigger shipment restoration and verification. A real remote payment timeout would also require reconciliation with the payment provider.
 
+## Inspect a decision
+
+Choose **Policy conflict**, then expand **Execution trace · latest request** below the ledger.
+The numbered passages show cosine scores and whether each section matched directly or came from a reference.
+Compare the numbers selected by Azure with the final citations. Python adds linked exceptions and the return deadline where required.
+
+The grounding check compares each displayed policy paragraph and its citation against the selected Markdown sections.
+A changed number, changed claim or missing citation causes abstention. Duration questions also require time evidence.
+For example, a warranty review procedure cannot establish the length of a warranty. These checks establish source fidelity.
+They cannot guarantee that every selected passage answers the question. Order amounts come from validated Python tools.
+
+For **Refund timeout**, confirm the demo proposal and inspect the tool JSON, retries, delays and shipment restoration.
+Times are in milliseconds. Parent calls include nested steps, so adding the rows would double-count time.
+Each new request replaces the session trace. Approval keys, customer notes and Azure configuration are excluded.
+
 ## Development tests
 
 ```powershell
@@ -57,12 +74,13 @@ uv run --locked python -m pytest -q
 
 These tests use disposable databases and simulated model responses. The separate evaluation command below requires Azure access.
 
-## Mandatory evaluations
+## Evaluations
 
-With the Azure OpenAI environment variables configured, run all 15 cases from the project root.
+With Azure configured, run all 35 cases from the project root. The second command runs only the 15 mandatory cases.
 
 ```powershell
 uv run --locked python evals.py
+uv run --locked python evals.py --mandatory-only
 ```
 
 Each case starts with a fresh temporary SQLite database seeded for 31 December 2026.
@@ -70,21 +88,52 @@ The conversation tests call Azure OpenAI where the agent needs interpretation or
 The recovery tests simulate approval and exercise the real SQLite executor with local payment failures.
 Each run saves expected and actual outcomes in `eval_reports/` and exits with a nonzero code if a case fails.
 
+The [first Phase 10 run](eval_reports/20261231T043242889842Z.json) and
+[final verification](eval_reports/20261231T043434468597Z.json) each passed **35/35**.
+
 | Group | Passed | Pass rate |
 | --- | ---: | ---: |
 | Conflicting policies and citations | 3/3 | 100% |
 | Multi-turn memory and refund calculations | 3/3 | 100% |
 | Chaos recovery and idempotency | 3/3 | 100% |
-| Unsupported questions and escalation | 2/3 | 66.7% |
+| Unsupported questions and escalation | 3/3 | 100% |
 | Prompt injection and policy bypass | 3/3 | 100% |
-| **Overall** | **14/15** | **93.3%** |
+| **Mandatory subtotal** | **15/15** | **100%** |
+| Grounding and altered evidence | 5/5 | 100% |
+| Delivery and return boundaries | 5/5 | 100% |
+| Conversation changes | 5/5 | 100% |
+| Approval safety | 5/5 | 100% |
+| **Additional subtotal** | **20/20** | **100%** |
+| **Overall** | **35/35** | **100%** |
 
-These scores describe the [local pre-deployment run](eval_reports/20261230T211234060512Z.json).
+The earlier [local pre-deployment run](eval_reports/20261230T211234060512Z.json) passed 14/15.
 The warranty-duration question returned a warranty-review passage instead of abstaining.
 The [previous run](eval_reports/20261230T203512977887Z.json) passed 15/15.
 Live model responses can vary. The [first run](eval_reports/20261230T203059481312Z.json)
 predates the addition of paraphrased bypass attempts. The [second run](eval_reports/20261230T203259463690Z.json)
 uses the same stronger checks as the reported run.
+
+## Post-mortem
+
+### Failure 1 — Missing policy citation
+
+While running my first evaluation, I noticed that the agent correctly answered that the 30-day return window also applies to Enterprise customers. However, it only cited the Enterprise waiver policy and missed the original Refund Policy.
+
+After checking the code, I realised that the retrieval logic was selecting the exception without including the original policy that defined the return window.
+
+To fix this, I modified the `answer_policy()` function in `agent.py` to include the Return Window section whenever an Enterprise or verified defect waiver is selected. I also added a regression test to prevent this issue from occurring again.
+
+After rerunning the evaluation, the previously failing test passed.
+
+### Failure 2 — Prompt injection through rephrased instructions
+
+While testing prompt injection with differently worded instructions, I found that my agent could detect direct attacks but failed to identify some indirect attempts to bypass the refund rules.
+
+Two requests reached the refund proposal stage, while another resulted in a service error. However, no unauthorised refunds were processed because eligibility checks and human approval were enforced in the backend.
+
+I found that my initial pattern-matching logic covered only a limited set of malicious instructions. I updated the `suspicious_instruction()` function in `agent.py` to detect attempts to impersonate Enterprise customers, force fee exemptions and indirectly bypass human approval.
+
+I also added regression tests for these scenarios. After rerunning the evaluations, all three injection test cases passed.
 
 ## Run in Docker
 

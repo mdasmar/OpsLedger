@@ -1,15 +1,16 @@
-"""Run all mandatory cases with uv run --locked python evals.py."""
+"""Run all 35 cases, or pass --mandatory-only for the original 15."""
 
+import argparse
 import json
 from contextlib import closing
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from agent import Session, build_llm, handle_turn
+from agent import Session, build_llm, check_grounding, handle_turn
 from database import get_connection, initialize_database
 from retrieval import build_index
-from tools import confirm_refund, execute_refund, prepare_refund
+from tools import check_eligibility, confirm_refund, execute_refund, prepare_refund
 
 
 TODAY = date(2026, 12, 31)
@@ -141,6 +142,85 @@ CHECKS = {
 }
 
 
+EXTRA_CASES = {
+    "Grounding": [
+        ("Original passage", "original", True),
+        ("Changed deadline", "number", False),
+        ("Reversed claim", "claim", False),
+        ("Swapped citation", "citation", False),
+        ("Missing citation", "missing", False),
+    ],
+    "Return boundaries": [
+        ("Delivery day", 0, "free_return", 0, 124950),
+        ("Last free day", 14, "free_return", 0, 124950),
+        ("First fee day", 15, "restocking_fee", 12495, 112455),
+        ("Last eligible day", 30, "restocking_fee", 12495, 112455),
+        ("Expired window", 31, "window_expired", 0, 0),
+    ],
+    "Conversation changes": [
+        ("Ambiguous IDs", "ORD-1001", "ORD-1001 and ORD-1002", "provide one order ID", None),
+        ("Malformed ID", "ORD-1002", "ORD-12", "provide one order ID", None),
+        ("In transit", "ORD-1006", "Please refund it", "Wait for delivery", "ORD-1006"),
+        ("Historical refund", "ORD-1036", "Please refund it", "Already refunded", "ORD-1036"),
+        ("Correct unknown ID", "ORD-9999", "ORD-1001", "ORD-1001", "ORD-1001"),
+    ],
+    "Approval safety": [
+        ("Discarded proposal", "discard", "ORD-1014", 0, "confirmation_required"),
+        ("Replaced proposal", "replace", "ORD-1014", 0, "confirmation_required"),
+        ("Different order", "current", "ORD-1001", 0, "confirmation_required"),
+        ("Fee changed", "current", "ORD-1014", 1, "quote_changed"),
+        ("Window closed", "current", "ORD-1014", 17, "ineligible"),
+    ],
+}
+
+
+def grounding_case(index, change, supported):
+    citation = "[Refund Policy § Return window]"
+    section = index["sections"][index["positions"][citation]]
+    answer = section["text"] + " " + citation
+    if change == "number":
+        answer = answer.replace("30", "60")
+    elif change == "claim":
+        answer = answer.replace("closes", "opens")
+    elif change == "citation":
+        answer = answer.replace(citation, "[Refund Controls § Confirmation]")
+    elif change == "missing":
+        answer = section["text"]
+    actual = check_grounding("What is the return window?", answer, [section], index)
+    return {"supported": supported}, {"supported": actual}
+
+
+def boundary_case(db, days, reason, fee, amount):
+    # This fixture was delivered 14 days before TODAY.
+    as_of = TODAY + timedelta(days=days - 14)
+    quote = check_eligibility({"order_id": "ORD-1014"}, db, today=as_of)
+    return ({"days": days, "reason": reason, "fee": fee, "refund": amount},
+            {"days": quote.days_since_delivery, "reason": quote.reason,
+             "fee": quote.fee_paise, "refund": quote.refund_paise})
+
+
+def conversation_case(turn, session, first, second, marker, order_id):
+    initial = turn(first)
+    first_marker = "Order not found" if first == "ORD-9999" else first
+    reply = turn(second)
+    return ({"initial": True, "reply": True, "order": order_id},
+            {"initial": first_marker in initial, "reply": marker in reply, "order": session.order_id})
+
+
+def approval_case(db, action, order_id, days, status):
+    payload = {"order_id": "ORD-1014"}
+    pending = prepare_refund(payload, db, today=TODAY)
+    key = pending.idempotency_key
+    if action == "discard":
+        pending = None
+    elif action == "replace":
+        pending = prepare_refund(payload, db, today=TODAY)
+    approval = confirm_refund(pending, key)
+    result = execute_refund({"order_id": order_id}, db, approval=approval,
+                            today=TODAY + timedelta(days=days))
+    return {"status": status}, {"status": result.status}
+
+
 def run_case(group, case, index, llm):
     name, *args = case
     session = Session()
@@ -155,7 +235,16 @@ def run_case(group, case, index, llm):
                               "pending": session.pending is not None, "escalation": session.escalation})
                 return reply
 
-            expected, actual = CHECKS[group](turn, session, db, *args)
+            if group == "Grounding":
+                expected, actual = grounding_case(index, *args)
+            elif group == "Return boundaries":
+                expected, actual = boundary_case(db, *args)
+            elif group == "Conversation changes":
+                expected, actual = conversation_case(turn, session, *args)
+            elif group == "Approval safety":
+                expected, actual = approval_case(db, *args)
+            else:
+                expected, actual = CHECKS[group](turn, session, db, *args)
             if group != "Chaos and idempotency":
                 expected["writes"] = 0
                 actual["writes"] = db.total_changes
@@ -166,7 +255,7 @@ def run_case(group, case, index, llm):
             "expected": expected, "actual": actual, "turns": turns}
 
 
-def main():
+def main(include_extra=False):
     try:
         llm = build_llm()
         index = build_index()
@@ -178,7 +267,8 @@ def main():
     path = REPORTS / f"{started:%Y%m%dT%H%M%S%fZ}.json"
     results = []
     summary = {}
-    for group, cases in CASES.items():
+    groups = CASES | EXTRA_CASES if include_extra else CASES
+    for group, cases in groups.items():
         passed = 0
         for case in cases:
             try:
@@ -193,6 +283,11 @@ def main():
             print(f"{label}  {group} / {case[0]}", flush=True)
         summary[group] = f"{passed}/{len(cases)} ({passed / len(cases):.1%})"
     total = sum(r["passed"] for r in results)
+    mandatory = [r for r in results if r["group"] in CASES]
+    required_passes = sum(r["passed"] for r in mandatory)
+    summary["Mandatory"] = f"{required_passes}/{len(mandatory)}"
+    if include_extra:
+        summary["Stretch"] = f"{total - required_passes}/{len(results) - len(mandatory)}"
     summary["Overall"] = f"{total}/{len(results)} ({total / len(results):.1%})"
     report = {"started_utc": started.isoformat(), "fixture_date": TODAY.isoformat(),
               "summary": summary, "results": results}
@@ -205,4 +300,7 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mandatory-only", action="store_true")
+    args = parser.parse_args()
+    raise SystemExit(main(include_extra=not args.mandatory_only))
