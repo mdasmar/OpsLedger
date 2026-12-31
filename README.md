@@ -148,16 +148,7 @@ Open [localhost:7860](http://localhost:7860). The container runs as user 1000. S
 
 ## Deploy on Render
 
-1. Sign in to the [Render dashboard](https://dashboard.render.com/), select your workspace and choose **New → Blueprint**. Connect GitHub and grant access to `mdasmar/OpsLedger`.
-2. Click **Connect** beside the repository. Name the Blueprint `opsledger`, select branch `main` and leave the Blueprint path at `render.yaml` in the repository root.
-3. Check that the preview shows one **Free** Docker web service named `opsledger` in **Singapore**. The [Blueprint](render.yaml) uses `./Dockerfile`, build context `.`, automatic deploys on commits and health check path `/_stcore/health`. Leave the root directory, command overrides and pre-deploy command blank. No disk or separate database is required.
-4. Enter the values of `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_DEPLOYMENT` in their respective private environment fields. Copy only each value from your local settings. Never commit these values. Leave `PORT` unset in the dashboard so Render supplies it (default 10000).
-5. Click **Deploy Blueprint**. Open the service and watch **Events** and **Logs** until it is **Live**. If a variable was missed, add it under **Environment** and redeploy.
-6. In a signed-out browser, open the assigned HTTPS URL. Append `/_stcore/health` to the origin and check for `ok`. Test **Policy conflict** in the app as well. The health endpoint checks Streamlit availability only. Public visitors use the host's Azure quota.
-
-**Free hosting limits.** Render can spin down a Free service after 15 minutes without inbound traffic. The next request can take about a minute to wake it. Open the app before a demo. The free filesystem is temporary. A spin-down, restart or redeploy can erase the SQLite ledger and refund history. The first Streamlit session creates the tables and seeds an empty database automatically. Existing populated databases are left intact. Duplicate protection applies within the lifetime of that database. Use fictional data only.
-
-See Render’s [Blueprint setup](https://render.com/docs/infrastructure-as-code), [Docker runtime](https://render.com/docs/docker) and [Free service limits](https://render.com/docs/free).
+**Free hosting limits.** Render can spin down a Free service after 15 minutes without inbound traffic. The next request can take about a minute to wake it. The free filesystem is temporary. A spin-down, restart or redeploy can erase the SQLite ledger and refund history. The first Streamlit session creates the tables and seeds an empty database automatically. Existing populated databases are left intact. Duplicate protection applies within the lifetime of that database. Use fictional data only.
 
 ## Updating dependencies
 
